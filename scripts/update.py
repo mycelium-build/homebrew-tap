@@ -88,6 +88,10 @@ def verify_dmg(path, version, channel, arch):
             expected_arch = 'arm64' if arch == 'aarch64' else 'x86_64'
             if run('lipo', '-archs', str(binary)) != expected_arch:
                 raise ValueError('Unexpected executable architecture')
+            # Releases before the CLI was bundled have no datalith-cli.
+            cli = app / 'Contents/MacOS/datalith-cli'
+            if cli.exists() and run('lipo', '-archs', str(cli)) != expected_arch:
+                raise ValueError('Unexpected CLI architecture')
             commands = run('otool', '-l', str(binary))
             minimum = re.search(r'\bminos (\d+(?:\.\d+)+)', commands)
             if not minimum:
@@ -96,18 +100,21 @@ def verify_dmg(path, version, channel, arch):
                 raise ValueError('Cannot determine minimum macOS version')
             print(json.dumps({'asset': path.name, 'identifier': identifier, 'version': version,
                               'build': info['CFBundleVersion'], 'arch': expected_arch,
-                              'minimum_macos': minimum[1], 'team': TEAM}), flush=True)
-            return minimum[1]
+                              'minimum_macos': minimum[1], 'team': TEAM, 'cli': cli.exists()}), flush=True)
+            return cli.exists()
         finally:
             subprocess.run(['hdiutil', 'detach', directory], check=True, stdout=subprocess.DEVNULL)
 
 
-def render(version, channel, hashes):
+def render(version, channel, hashes, cli):
     preview = channel == 'preview'
     token = 'datalith@preview' if preview else 'datalith'
     product = 'Datalith Preview' if preview else 'Datalith'
     stem = product.replace(' ', '.')
     identifier = 'build.mycelium.datalith' + ('-preview' if preview else '')
+    command = 'datalith-preview-cli' if preview else 'datalith-cli'
+    binary = f'''  binary "#{{appdir}}/{product}.app/Contents/MacOS/datalith-cli", target: "{command}"
+''' if cli else ''
     return f'''cask "{token}" do
   arch arm: "aarch64", intel: "x64"
 
@@ -131,7 +138,7 @@ def render(version, channel, hashes):
   depends_on :macos
 
   app "{product}.app"
-
+{binary}
   uninstall quit: "{identifier}"
 end
 '''
@@ -159,6 +166,7 @@ def main():
             if old and version_key('v' + old[1]) > version_key(release['tag_name']):
                 raise ValueError('Refusing to downgrade a cask; review removed releases manually')
         hashes = {}
+        clis = []
         for arch, asset in assets_for(release).items():
             path = args.cache / asset['name']
             if not path.exists():
@@ -169,8 +177,8 @@ def main():
             if path.stat().st_size != asset['size'] or 'sha256:' + digest != asset['digest']:
                 raise ValueError(f"Checksum/size mismatch for {path}; remove cached file before retrying")
             hashes[arch] = digest
-            verify_dmg(path, version, channel, arch)
-        pending[destination] = render(version, channel, hashes)
+            clis.append(verify_dmg(path, version, channel, arch))
+        pending[destination] = render(version, channel, hashes, all(clis))
     # No cask changes until every requested artifact passes all checks.
     for destination, content in pending.items():
         destination.write_text(content)
