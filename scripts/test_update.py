@@ -45,5 +45,16 @@ class ReleaseTests(unittest.TestCase):
             update.assets_for(r)
 
 
+class RenderTests(unittest.TestCase):
+    hashes = {'aarch64': 'a' * 64, 'x64': 'b' * 64}
+
+    def test_cli_is_linked_only_when_bundled(self):
+        for channel, command in (('stable', 'datalith-cli'), ('preview', 'datalith-preview-cli')):
+            with self.subTest(channel=channel):
+                self.assertNotIn('binary', update.render('1.2.3', channel, self.hashes, False))
+                self.assertIn(f'/Contents/MacOS/datalith-cli", target: "{command}"\n',
+                              update.render('1.2.3', channel, self.hashes, True))
+
+
 if __name__ == '__main__':
     unittest.main()
