@@ -59,6 +59,42 @@ def run(*args):
     return subprocess.check_output(args, text=True, stderr=subprocess.STDOUT).strip()
 
 
+def verify_bundle_executables(app, info, channel, expected_arch):
+    stem = 'datalith-preview' if channel == 'preview' else 'datalith'
+    app_exec = f'{stem}-app'
+    bundle_executable = info['CFBundleExecutable']
+    macos_dir = app / 'Contents/MacOS'
+    cli = macos_dir / 'cli'
+
+    if bundle_executable == app_exec:
+        binary = macos_dir / app_exec
+        if not binary.is_file():
+            raise ValueError(f'Missing main executable: {binary.name}')
+        if run('lipo', '-archs', str(binary)) != expected_arch:
+            raise ValueError('Unexpected executable architecture')
+        if not cli.is_file():
+            raise ValueError('Missing bundled CLI in renamed app bundle')
+        if run('lipo', '-archs', str(cli)) != expected_arch:
+            raise ValueError('Unexpected CLI architecture')
+        legacy = macos_dir / stem
+        if legacy.exists() and run('lipo', '-archs', str(legacy)) != expected_arch:
+            raise ValueError('Unexpected legacy launcher architecture')
+        return binary, True
+
+    if bundle_executable == stem:
+        # Releases before the rename shipped only the GUI binary at Contents/MacOS/<stem>.
+        binary = macos_dir / stem
+        if not binary.is_file():
+            raise ValueError(f'Missing main executable: {binary.name}')
+        if run('lipo', '-archs', str(binary)) != expected_arch:
+            raise ValueError('Unexpected executable architecture')
+        if cli.exists():
+            raise ValueError('Unexpected bundled CLI in legacy app bundle')
+        return binary, False
+
+    raise ValueError(f'Unexpected CFBundleExecutable: {bundle_executable}')
+
+
 def verify_dmg(path, version, channel, arch):
     product = 'Datalith Preview' if channel == 'preview' else 'Datalith'
     identifier = 'build.mycelium.datalith' + ('-preview' if channel == 'preview' else '')
@@ -84,14 +120,8 @@ def verify_dmg(path, version, channel, arch):
                 raise ValueError('Unexpected signing team or missing hardened runtime')
             run('xcrun', 'stapler', 'validate', str(app))
             run('spctl', '--assess', '--type', 'execute', str(app))
-            binary = app / 'Contents/MacOS' / info['CFBundleExecutable']
             expected_arch = 'arm64' if arch == 'aarch64' else 'x86_64'
-            if run('lipo', '-archs', str(binary)) != expected_arch:
-                raise ValueError('Unexpected executable architecture')
-            # Releases before the CLI was bundled have no datalith-cli.
-            cli = app / 'Contents/MacOS/datalith-cli'
-            if cli.exists() and run('lipo', '-archs', str(cli)) != expected_arch:
-                raise ValueError('Unexpected CLI architecture')
+            binary, has_cli = verify_bundle_executables(app, info, channel, expected_arch)
             commands = run('otool', '-l', str(binary))
             minimum = re.search(r'\bminos (\d+(?:\.\d+)+)', commands)
             if not minimum:
@@ -100,10 +130,17 @@ def verify_dmg(path, version, channel, arch):
                 raise ValueError('Cannot determine minimum macOS version')
             print(json.dumps({'asset': path.name, 'identifier': identifier, 'version': version,
                               'build': info['CFBundleVersion'], 'arch': expected_arch,
-                              'minimum_macos': minimum[1], 'team': TEAM, 'cli': cli.exists()}), flush=True)
-            return cli.exists()
+                              'minimum_macos': minimum[1], 'team': TEAM, 'cli': has_cli}), flush=True)
+            return has_cli
         finally:
             subprocess.run(['hdiutil', 'detach', directory], check=True, stdout=subprocess.DEVNULL)
+
+
+def resolve_cli_flag(flags):
+    unique = set(flags)
+    if len(unique) != 1:
+        raise ValueError(f'Architectures disagree on bundled CLI layout: {flags}')
+    return next(iter(unique))
 
 
 def render(version, channel, hashes, cli):
@@ -111,10 +148,13 @@ def render(version, channel, hashes, cli):
     token = 'datalith@preview' if preview else 'datalith'
     product = 'Datalith Preview' if preview else 'Datalith'
     stem = product.replace(' ', '.')
+    command_stem = 'datalith-preview' if preview else 'datalith'
+    app_command = f'{command_stem}-app'
     identifier = 'build.mycelium.datalith' + ('-preview' if preview else '')
-    command = 'datalith-preview-cli' if preview else 'datalith-cli'
-    binary = f'''  binary "#{{appdir}}/{product}.app/Contents/MacOS/datalith-cli", target: "{command}"
-''' if cli else ''
+    binary = (
+        f'  binary "#{{appdir}}/{product}.app/Contents/MacOS/cli", target: "{command_stem}"\n'
+        f'  binary "#{{appdir}}/{product}.app/Contents/MacOS/{app_command}", target: "{app_command}"\n'
+    ) if cli else ''
     return f'''cask "{token}" do
   arch arm: "aarch64", intel: "x64"
 
@@ -178,7 +218,7 @@ def main():
                 raise ValueError(f"Checksum/size mismatch for {path}; remove cached file before retrying")
             hashes[arch] = digest
             clis.append(verify_dmg(path, version, channel, arch))
-        pending[destination] = render(version, channel, hashes, all(clis))
+        pending[destination] = render(version, channel, hashes, resolve_cli_flag(clis))
     # No cask changes until every requested artifact passes all checks.
     for destination, content in pending.items():
         destination.write_text(content)

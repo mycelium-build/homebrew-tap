@@ -1,3 +1,5 @@
+from pathlib import Path
+import tempfile
 import unittest
 from unittest.mock import patch
 import update
@@ -48,12 +50,75 @@ class ReleaseTests(unittest.TestCase):
 class RenderTests(unittest.TestCase):
     hashes = {'aarch64': 'a' * 64, 'x64': 'b' * 64}
 
-    def test_cli_is_linked_only_when_bundled(self):
-        for channel, command in (('stable', 'datalith-cli'), ('preview', 'datalith-preview-cli')):
+    def test_commands_are_linked_only_when_bundled(self):
+        for channel, product, cli_cmd, app_cmd in (
+            ('stable', 'Datalith', 'datalith', 'datalith-app'),
+            ('preview', 'Datalith Preview', 'datalith-preview', 'datalith-preview-app'),
+        ):
             with self.subTest(channel=channel):
-                self.assertNotIn('binary', update.render('1.2.3', channel, self.hashes, False))
-                self.assertIn(f'/Contents/MacOS/datalith-cli", target: "{command}"\n',
-                              update.render('1.2.3', channel, self.hashes, True))
+                legacy = update.render('1.2.3', channel, self.hashes, False)
+                self.assertNotIn('binary ', legacy)
+                renamed = update.render('1.2.3', channel, self.hashes, True)
+                self.assertIn(
+                    f'  binary "#{{appdir}}/{product}.app/Contents/MacOS/cli", target: "{cli_cmd}"\n',
+                    renamed,
+                )
+                self.assertIn(
+                    f'  binary "#{{appdir}}/{product}.app/Contents/MacOS/{app_cmd}", target: "{app_cmd}"\n',
+                    renamed,
+                )
+
+
+class BundleLayoutTests(unittest.TestCase):
+    def make_bundle(self, root, product, files):
+        app = Path(root) / f'{product}.app'
+        macos = app / 'Contents/MacOS'
+        macos.mkdir(parents=True)
+        for name in files:
+            (macos / name).write_bytes(b'macho')
+        return app
+
+    def test_accepts_renamed_layout_with_cli_and_legacy_shim(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            app = self.make_bundle(temporary, 'Datalith Preview', ('datalith-preview-app', 'cli', 'datalith-preview'))
+            with patch.object(update, 'run', return_value='arm64'):
+                binary, has_cli = update.verify_bundle_executables(
+                    app, {'CFBundleExecutable': 'datalith-preview-app'}, 'preview', 'arm64'
+                )
+            self.assertEqual(binary, app / 'Contents/MacOS/datalith-preview-app')
+            self.assertTrue(has_cli)
+
+    def test_accepts_historical_gui_only_layout(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            app = self.make_bundle(temporary, 'Datalith', ('datalith',))
+            with patch.object(update, 'run', return_value='x86_64'):
+                binary, has_cli = update.verify_bundle_executables(
+                    app, {'CFBundleExecutable': 'datalith'}, 'stable', 'x86_64'
+                )
+            self.assertEqual(binary, app / 'Contents/MacOS/datalith')
+            self.assertFalse(has_cli)
+
+    def test_rejects_missing_cli_wrong_arch_or_unexpected_executable(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            app = self.make_bundle(temporary, 'Datalith', ('datalith-app', 'datalith'))
+            with patch.object(update, 'run', return_value='arm64'):
+                with self.assertRaises(ValueError):
+                    update.verify_bundle_executables(app, {'CFBundleExecutable': 'datalith-app'}, 'stable', 'arm64')
+
+            (app / 'Contents/MacOS/cli').write_bytes(b'macho')
+            with patch.object(update, 'run', side_effect=['arm64', 'x86_64']):
+                with self.assertRaises(ValueError):
+                    update.verify_bundle_executables(app, {'CFBundleExecutable': 'datalith-app'}, 'stable', 'arm64')
+
+            with patch.object(update, 'run', return_value='arm64'):
+                with self.assertRaises(ValueError):
+                    update.verify_bundle_executables(app, {'CFBundleExecutable': 'other'}, 'stable', 'arm64')
+
+    def test_architectures_must_agree_on_cli_layout(self):
+        self.assertTrue(update.resolve_cli_flag([True, True]))
+        self.assertFalse(update.resolve_cli_flag([False, False]))
+        with self.assertRaises(ValueError):
+            update.resolve_cli_flag([True, False])
 
 
 if __name__ == '__main__':

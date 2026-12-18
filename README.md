@@ -21,6 +21,11 @@ brew install --cask mycelium-build/tap/datalith@preview
 Both applications can be installed together. Each keeps its integrated updater
 and receives updates from its own channel.
 
+Releases that bundle the CLI also link both shell commands onto your `PATH`:
+
+- Stable: `datalith` (CLI) and `datalith-app` (desktop app)
+- Preview: `datalith-preview` (CLI) and `datalith-preview-app` (desktop app)
+
 ## Automation
 
 After a Datalith release, the application repository triggers
