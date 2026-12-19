@@ -38,23 +38,20 @@ def latest(releases, channel):
     return max(candidates, key=lambda r: version_key(r['tag_name']))
 
 
-def assets_for(release):
+def asset_for(release):
     tag = release['tag_name']
     stem = 'Datalith.Preview' if channel_of(tag) == 'preview' else 'Datalith'
-    result = {}
-    for arch in ('aarch64', 'x64'):
-        name = f"{stem}_{tag[1:]}_{arch}.dmg"
-        matches = [a for a in release['assets'] if a['name'] == name]
-        if len(matches) != 1:
-            raise ValueError(f"Expected exactly one {name}")
-        asset = matches[0]
-        expected = f"https://github.com/{REPOSITORY}/releases/download/{tag}/{name}"
-        if asset['browser_download_url'] != expected:
-            raise ValueError(f"Unexpected download URL: {asset['browser_download_url']}")
-        if not re.fullmatch(r'sha256:[0-9a-f]{64}', asset.get('digest') or ''):
-            raise ValueError(f"Missing GitHub SHA-256 for {name}")
-        result[arch] = asset
-    return result
+    name = f"{stem}_{tag[1:]}_aarch64.dmg"
+    matches = [a for a in release['assets'] if a['name'] == name]
+    if len(matches) != 1:
+        raise ValueError(f"Expected exactly one {name}")
+    asset = matches[0]
+    expected = f"https://github.com/{REPOSITORY}/releases/download/{tag}/{name}"
+    if asset['browser_download_url'] != expected:
+        raise ValueError(f"Unexpected download URL: {asset['browser_download_url']}")
+    if not re.fullmatch(r'sha256:[0-9a-f]{64}', asset.get('digest') or ''):
+        raise ValueError(f"Missing GitHub SHA-256 for {name}")
+    return asset
 
 
 def run(*args):
@@ -69,7 +66,7 @@ def check_signature(code):
         raise ValueError(f'Unexpected signing team or missing hardened runtime: {code}')
 
 
-def verify_bundle_executables(app, info, channel, expected_arch):
+def verify_bundle_executables(app, info, channel):
     stem = 'datalith-preview' if channel == 'preview' else 'datalith'
     app_exec = f'{stem}-app'
     bundle_executable = info['CFBundleExecutable']
@@ -80,14 +77,14 @@ def verify_bundle_executables(app, info, channel, expected_arch):
         binary = macos_dir / app_exec
         if not binary.is_file():
             raise ValueError(f'Missing main executable: {binary.name}')
-        if run('lipo', '-archs', str(binary)) != expected_arch:
+        if run('lipo', '-archs', str(binary)) != 'arm64':
             raise ValueError('Unexpected executable architecture')
         if not cli.is_file():
             raise ValueError('Missing bundled CLI in renamed app bundle')
-        if run('lipo', '-archs', str(cli)) != expected_arch:
+        if run('lipo', '-archs', str(cli)) != 'arm64':
             raise ValueError('Unexpected CLI architecture')
         legacy = macos_dir / stem
-        if legacy.exists() and run('lipo', '-archs', str(legacy)) != expected_arch:
+        if legacy.exists() and run('lipo', '-archs', str(legacy)) != 'arm64':
             raise ValueError('Unexpected legacy launcher architecture')
         return binary, True
 
@@ -96,7 +93,7 @@ def verify_bundle_executables(app, info, channel, expected_arch):
         binary = macos_dir / stem
         if not binary.is_file():
             raise ValueError(f'Missing main executable: {binary.name}')
-        if run('lipo', '-archs', str(binary)) != expected_arch:
+        if run('lipo', '-archs', str(binary)) != 'arm64':
             raise ValueError('Unexpected executable architecture')
         if cli.exists():
             raise ValueError('Unexpected bundled CLI in legacy app bundle')
@@ -105,7 +102,7 @@ def verify_bundle_executables(app, info, channel, expected_arch):
     raise ValueError(f'Unexpected CFBundleExecutable: {bundle_executable}')
 
 
-def verify_dmg(path, version, channel, arch):
+def verify_dmg(path, version, channel):
     product = 'Datalith Preview' if channel == 'preview' else 'Datalith'
     identifier = 'build.mycelium.datalith' + ('-preview' if channel == 'preview' else '')
     run('codesign', '--verify', '--strict', str(path))
@@ -128,8 +125,7 @@ def verify_dmg(path, version, channel, arch):
             check_signature(app)
             run('xcrun', 'stapler', 'validate', str(app))
             run('spctl', '--assess', '--type', 'execute', str(app))
-            expected_arch = 'arm64' if arch == 'aarch64' else 'x86_64'
-            binary, has_cli = verify_bundle_executables(app, info, channel, expected_arch)
+            binary, has_cli = verify_bundle_executables(app, info, channel)
             # The CLI and the legacy launcher are signed on their own, next to the main executable.
             for executable in sorted((app / 'Contents/MacOS').iterdir()):
                 run('codesign', '--verify', '--strict', str(executable))
@@ -141,21 +137,14 @@ def verify_dmg(path, version, channel, arch):
             if not minimum:
                 raise ValueError('Cannot determine minimum macOS version')
             print(json.dumps({'asset': path.name, 'identifier': identifier, 'version': version,
-                              'build': info['CFBundleVersion'], 'arch': expected_arch,
+                              'build': info['CFBundleVersion'], 'arch': 'arm64',
                               'minimum_macos': minimum[1], 'team': TEAM, 'cli': has_cli}), flush=True)
             return has_cli
         finally:
             subprocess.run(['hdiutil', 'detach', directory], check=True, stdout=subprocess.DEVNULL)
 
 
-def resolve_cli_flag(flags):
-    unique = set(flags)
-    if len(unique) != 1:
-        raise ValueError(f'Architectures disagree on bundled CLI layout: {flags}')
-    return next(iter(unique))
-
-
-def render(version, channel, hashes, cli):
+def render(version, channel, sha256, cli):
     preview = channel == 'preview'
     token = 'datalith@preview' if preview else 'datalith'
     product = 'Datalith Preview' if preview else 'Datalith'
@@ -168,13 +157,10 @@ def render(version, channel, hashes, cli):
         f'  binary "#{{appdir}}/{product}.app/Contents/MacOS/{app_command}", target: "{app_command}"\n'
     ) if cli and channel in CLI_CHANNELS else ''
     return f'''cask "{token}" do
-  arch arm: "aarch64", intel: "x64"
-
   version "{version}"
-  sha256 arm:   "{hashes['aarch64']}",
-         intel: "{hashes['x64']}"
+  sha256 "{sha256}"
 
-  url "https://github.com/{REPOSITORY}/releases/download/v#{{version}}/{stem}_#{{version}}_#{{arch}}.dmg"
+  url "https://github.com/{REPOSITORY}/releases/download/v#{{version}}/{stem}_#{{version}}_aarch64.dmg"
   name "{product}"
   desc "Local-first knowledge workspace"
   homepage "https://datalith.work/"
@@ -187,6 +173,7 @@ def render(version, channel, hashes, cli):
   end
 
   auto_updates true
+  depends_on arch: :arm64
   depends_on :macos
 
   app "{product}.app"
@@ -217,20 +204,17 @@ def main():
             old = re.search(r'^  version "([^"]+)"', destination.read_text(), re.M)
             if old and version_key('v' + old[1]) > version_key(release['tag_name']):
                 raise ValueError('Refusing to downgrade a cask; review removed releases manually')
-        hashes = {}
-        clis = []
-        for arch, asset in assets_for(release).items():
-            path = args.cache / asset['name']
-            if not path.exists():
-                with urlopen(asset['browser_download_url'], timeout=120) as response:
-                    data = response.read()
-                path.write_bytes(data)
-            digest = hashlib.sha256(path.read_bytes()).hexdigest()
-            if path.stat().st_size != asset['size'] or 'sha256:' + digest != asset['digest']:
-                raise ValueError(f"Checksum/size mismatch for {path}; remove cached file before retrying")
-            hashes[arch] = digest
-            clis.append(verify_dmg(path, version, channel, arch))
-        pending[destination] = render(version, channel, hashes, resolve_cli_flag(clis))
+        asset = asset_for(release)
+        path = args.cache / asset['name']
+        if not path.exists():
+            with urlopen(asset['browser_download_url'], timeout=120) as response:
+                data = response.read()
+            path.write_bytes(data)
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        if path.stat().st_size != asset['size'] or 'sha256:' + digest != asset['digest']:
+            raise ValueError(f"Checksum/size mismatch for {path}; remove cached file before retrying")
+        has_cli = verify_dmg(path, version, channel)
+        pending[destination] = render(version, channel, digest, has_cli)
     # No cask changes until every requested artifact passes all checks.
     for destination, content in pending.items():
         destination.write_text(content)
