@@ -14,6 +14,8 @@ REPOSITORY = "mycelium-build/datalith-app"
 ROOT = Path(__file__).resolve().parents[1]
 TAG = re.compile(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-rc\.(0|[1-9][0-9]*))?")
 TEAM = "RJF38225T9"
+# Channels whose cask links the bundled commands. Stable joins once a stable release bundles them.
+CLI_CHANNELS = {'preview'}
 
 
 def version_key(tag):
@@ -57,6 +59,14 @@ def assets_for(release):
 
 def run(*args):
     return subprocess.check_output(args, text=True, stderr=subprocess.STDOUT).strip()
+
+
+def check_signature(code):
+    signature = run('codesign', '-dv', '--verbose=4', str(code))
+    if (f'TeamIdentifier={TEAM}' not in signature
+            or 'Authority=Developer ID Application:' not in signature
+            or not re.search(r'^CodeDirectory .*flags=0x[0-9a-f]+\([^)]*\bruntime\b', signature, re.M)):
+        raise ValueError(f'Unexpected signing team or missing hardened runtime: {code}')
 
 
 def verify_bundle_executables(app, info, channel, expected_arch):
@@ -115,13 +125,15 @@ def verify_dmg(path, version, channel, arch):
             if info['CFBundleIdentifier'] != identifier or info['CFBundleShortVersionString'] != version:
                 raise ValueError(f"Bundle identity/version mismatch: {info}")
             run('codesign', '--verify', '--deep', '--strict', str(app))
-            signature = run('codesign', '-dv', '--verbose=4', str(app))
-            if f'TeamIdentifier={TEAM}' not in signature or 'runtime' not in signature:
-                raise ValueError('Unexpected signing team or missing hardened runtime')
+            check_signature(app)
             run('xcrun', 'stapler', 'validate', str(app))
             run('spctl', '--assess', '--type', 'execute', str(app))
             expected_arch = 'arm64' if arch == 'aarch64' else 'x86_64'
             binary, has_cli = verify_bundle_executables(app, info, channel, expected_arch)
+            # The CLI and the legacy launcher are signed on their own, next to the main executable.
+            for executable in sorted((app / 'Contents/MacOS').iterdir()):
+                run('codesign', '--verify', '--strict', str(executable))
+                check_signature(executable)
             commands = run('otool', '-l', str(binary))
             minimum = re.search(r'\bminos (\d+(?:\.\d+)+)', commands)
             if not minimum:
@@ -154,7 +166,7 @@ def render(version, channel, hashes, cli):
     binary = (
         f'  binary "#{{appdir}}/{product}.app/Contents/MacOS/cli", target: "{command_stem}"\n'
         f'  binary "#{{appdir}}/{product}.app/Contents/MacOS/{app_command}", target: "{app_command}"\n'
-    ) if cli else ''
+    ) if cli and channel in CLI_CHANNELS else ''
     return f'''cask "{token}" do
   arch arm: "aarch64", intel: "x64"
 

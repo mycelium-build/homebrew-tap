@@ -50,9 +50,11 @@ class ReleaseTests(unittest.TestCase):
 class RenderTests(unittest.TestCase):
     hashes = {'aarch64': 'a' * 64, 'x64': 'b' * 64}
 
+    def test_stable_does_not_link_commands_yet(self):
+        self.assertNotIn('binary ', update.render('1.2.3', 'stable', self.hashes, True))
+
     def test_commands_are_linked_only_when_bundled(self):
         for channel, product, cli_cmd, app_cmd in (
-            ('stable', 'Datalith', 'datalith', 'datalith-app'),
             ('preview', 'Datalith Preview', 'datalith-preview', 'datalith-preview-app'),
         ):
             with self.subTest(channel=channel):
@@ -67,6 +69,25 @@ class RenderTests(unittest.TestCase):
                     f'  binary "#{{appdir}}/{product}.app/Contents/MacOS/{app_cmd}", target: "{app_cmd}"\n',
                     renamed,
                 )
+
+
+class SignatureTests(unittest.TestCase):
+    # Trimmed `codesign -dv --verbose=4` output of Contents/MacOS/cli in v1.2.0-rc.2.
+    signed = (f'Identifier=cli\nCodeDirectory v=20500 size=240591 flags=0x10000(runtime) hashes=7513+2 location=embedded\n'
+              f'Authority=Developer ID Application: Luca Mandrelli ({update.TEAM})\nTeamIdentifier={update.TEAM}')
+
+    def test_accepts_developer_id_with_hardened_runtime(self):
+        with patch.object(update, 'run', return_value=self.signed):
+            update.check_signature('cli')
+
+    def test_rejects_ad_hoc_other_team_or_no_runtime(self):
+        for output in (self.signed.replace('(runtime)', '(none)'),
+                       self.signed.replace(update.TEAM, 'ABCDE12345'),
+                       'Identifier=cli\nCodeDirectory v=20400 size=1 flags=0x20002(adhoc,linker-signed)\n'
+                       'Signature=adhoc\nTeamIdentifier=not set'):
+            with self.subTest(output=output), patch.object(update, 'run', return_value=output):
+                with self.assertRaises(ValueError):
+                    update.check_signature('cli')
 
 
 class BundleLayoutTests(unittest.TestCase):
