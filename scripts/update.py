@@ -14,8 +14,8 @@ REPOSITORY = "mycelium-build/datalith-app"
 ROOT = Path(__file__).resolve().parents[1]
 TAG = re.compile(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-rc\.(0|[1-9][0-9]*))?")
 TEAM = "RJF38225T9"
-# Channels whose cask links the bundled commands. Stable joins once a stable release bundles them.
-CLI_CHANNELS = {'preview'}
+# Channels whose cask links the bundled commands.
+CLI_CHANNELS = {'stable', 'preview'}
 
 
 def version_key(tag):
