@@ -50,11 +50,9 @@ class ReleaseTests(unittest.TestCase):
 class RenderTests(unittest.TestCase):
     hashes = {'aarch64': 'a' * 64, 'x64': 'b' * 64}
 
-    def test_stable_does_not_link_commands_yet(self):
-        self.assertNotIn('binary ', update.render('1.2.3', 'stable', self.hashes, True))
-
     def test_commands_are_linked_only_when_bundled(self):
         for channel, product, cli_cmd, app_cmd in (
+            ('stable', 'Datalith', 'datalith', 'datalith-app'),
             ('preview', 'Datalith Preview', 'datalith-preview', 'datalith-preview-app'),
         ):
             with self.subTest(channel=channel):
